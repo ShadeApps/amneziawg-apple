@@ -5,7 +5,7 @@ import Foundation
 
 extension Array {
 
-    /// Returns an array containing the results of mapping the given closure over the sequence’s
+    /// Returns an array containing the results of mapping the given closure over the sequence's
     /// elements concurrently.
     ///
     /// - Parameters:
@@ -18,14 +18,20 @@ extension Array {
         var result = [U?](repeating: nil, count: self.count)
         let resultQueue = DispatchQueue(label: "ConcurrentMapQueue")
 
-        let execute = queue?.sync ?? { $0() }
-
-        execute {
-            DispatchQueue.concurrentPerform(iterations: self.count) { index in
-                let value = transform(self[index])
-                resultQueue.sync {
-                    result[index] = value
+        withoutActuallyEscaping(transform) { escapableTransform in
+            let work = {
+                DispatchQueue.concurrentPerform(iterations: self.count) { index in
+                    let value = escapableTransform(self[index])
+                    resultQueue.sync {
+                        result[index] = value
+                    }
                 }
+            }
+
+            if let queue = queue {
+                queue.sync(execute: work)
+            } else {
+                work()
             }
         }
 
