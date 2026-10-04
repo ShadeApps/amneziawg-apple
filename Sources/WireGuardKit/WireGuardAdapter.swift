@@ -2,6 +2,7 @@
 // Copyright © 2018-2023 WireGuard LLC. All Rights Reserved.
 
 import Foundation
+import Network
 import NetworkExtension
 
 #if SWIFT_PACKAGE
@@ -38,8 +39,56 @@ private enum State {
     case temporaryShutdown(_ settingsGenerator: PacketTunnelSettingsGenerator)
 }
 
+/// Plain path values. Endpoints, gateways and description are in-memory only;
+/// callers must never log them. Runtime configuration (including keys) is not exposed.
+public struct WireGuardPathUpdate {
+    public let sequence: UInt64
+    public let backendEpoch: UInt64
+    public let status: Network.NWPath.Status
+    public let interfaces: [(name: String, type: NWInterface.InterfaceType, index: Int)]
+    public let supportsIPv4: Bool
+    public let supportsIPv6: Bool
+    public let supportsDNS: Bool
+    public let isExpensive: Bool
+    public let isConstrained: Bool
+    /// 0 = unknown, 1 = minimal, 2 = moderate, 3 = good; nil before iOS 26.
+    public let linkQuality: Int?
+    public let gateways: [String]
+    public let pathDescription: String
+    public let resolvedEndpoints: [String]
+    public let resolutionFailed: Bool
+    public let lastHandshakeSec: Int64?
+    public let rxBytes: UInt64
+    public let txBytes: UInt64
+}
+
+public enum WireGuardPathAction {
+    case reapply, skip
+}
+
+/// Sanitized runtime scalars for telemetry and the path watchdog.
+public struct WireGuardRuntimeLiveness {
+    public let backendEpoch: UInt64
+    public let status: Network.NWPath.Status
+    public let lastHandshakeSec: Int64?
+    public let rxBytes: UInt64
+    public let txBytes: UInt64
+}
+
 public class WireGuardAdapter {
     public typealias LogHandler = (WireGuardLogLevel, String) -> Void
+
+    /// Install before start. Called only on iOS, serialized on workQueue.
+    /// nil preserves upstream path handling and diagnostics.
+    public var pathUpdateArbiter: ((WireGuardPathUpdate) -> WireGuardPathAction)?
+
+    /// Optional diagnostic sink replacing the minimal decision log. Called once
+    /// per callback with an arbiter installed; never called on macOS.
+    public var pathUpdateLogHandler: ((WireGuardPathUpdate, WireGuardPathAction) -> Void)?
+
+    private var pathSequence: UInt64 = 0
+    private var backendEpoch: UInt64 = 0
+    private var lastPathStatus: Network.NWPath.Status = .unsatisfied
 
     /// Network routes monitor.
     private var networkMonitor: NWPathMonitor?
@@ -158,6 +207,37 @@ public class WireGuardAdapter {
     }
 
     // MARK: - Public methods
+
+    /// Read liveness without allowing the key-bearing wgGetConfig string to escape.
+    public func getRuntimeLiveness(completionHandler: @escaping (WireGuardRuntimeLiveness?) -> Void) {
+        workQueue.async {
+            #if os(iOS)
+            guard case .started(let handle, _) = self.state else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(self.runtimeLiveness(handle: handle))
+            #else
+            completionHandler(nil)
+            #endif
+        }
+    }
+
+    /// Watchdog entry. Serialized with path callbacks and inert on macOS.
+    /// reason must be a fixed policy label, never an endpoint or configuration.
+    public func reapplyPathConfiguration(reason: String) {
+        #if os(iOS)
+        workQueue.async {
+            guard case .started(let handle, let settingsGenerator) = self.state,
+                  self.lastPathStatus == .satisfied else { return }
+            let (wgConfig, _) = settingsGenerator.endpointUapiConfiguration()
+            self.logHandler(.verbose, "Path watchdog reapply reason=\(reason)")
+            wgSetConfig(handle, wgConfig)
+            wgDisableSomeRoamingForBrokenMobileSemantics(handle)
+            wgBumpSockets(handle)
+        }
+        #endif
+    }
 
     /// Returns a runtime configuration from WireGuard.
     /// - Parameter completionHandler: completion handler.
@@ -397,6 +477,7 @@ public class WireGuardAdapter {
         if handle < 0 {
             throw WireGuardAdapterError.startWireGuardBackend(handle)
         }
+        self.backendEpoch &+= 1
         self.logHandler(.verbose, "WireGuard backend started with handle \(handle)")
         #if os(iOS)
         wgDisableSomeRoamingForBrokenMobileSemantics(handle)
@@ -449,10 +530,21 @@ public class WireGuardAdapter {
 
     /// Helper method used by network path monitor.
     /// - Parameter path: new network path
-    private func didReceivePathUpdate(path: Network.NWPath) {
+    private func logUpstreamPathUpdate(_ path: Network.NWPath) {
         self.logHandler(.verbose, "Network change detected with \(path.status) route and interface order \(path.availableInterfaces)")
         let lastUpdate = self.lastNetworkSettingsUpdateAt.map { String(describing: $0) } ?? "nil"
         self.logHandler(.verbose, "Path update state: state=\(self.state) everHadHandshake=\(self.everHadHandshake) lastNetworkSettingsUpdateAt=\(lastUpdate)")
+    }
+
+    private func didReceivePathUpdate(path: Network.NWPath) {
+        #if os(iOS)
+        self.lastPathStatus = path.status
+        let hasArbiter = self.pathUpdateArbiter != nil
+        if hasArbiter { self.pathSequence &+= 1 }
+        if !hasArbiter { self.logUpstreamPathUpdate(path) }
+        #else
+        self.logUpstreamPathUpdate(path)
+        #endif
 
         #if os(macOS)
         if case .started(let handle, _) = self.state {
@@ -464,12 +556,17 @@ public class WireGuardAdapter {
             self.updateEverHadHandshake(handle: handle)
             if path.status.isSatisfiable {
                 let (wgConfig, resolutionResults) = settingsGenerator.endpointUapiConfiguration()
-                self.logEndpointResolutionResults(resolutionResults)
+                if !hasArbiter {
+                    self.logEndpointResolutionResults(resolutionResults)
+                } else if self.arbitratePath(path, handle: handle, resolutionResults: resolutionResults) == .skip {
+                    return
+                }
 
                 wgSetConfig(handle, wgConfig)
                 wgDisableSomeRoamingForBrokenMobileSemantics(handle)
                 wgBumpSockets(handle)
             } else {
+                if hasArbiter { _ = self.arbitratePath(path, handle: handle, resolutionResults: []) }
                 if self.shouldPauseBackendOnUnsatisfiedPath() {
                     self.logHandler(.verbose, "Connectivity offline, pausing backend.")
 
@@ -486,6 +583,7 @@ public class WireGuardAdapter {
             }
 
         case .temporaryShutdown(let settingsGenerator):
+            if hasArbiter { _ = self.arbitratePath(path, handle: nil, resolutionResults: []) }
             guard path.status.isSatisfiable else { return }
 
             self.logHandler(.verbose, "Connectivity online, resuming backend.")
@@ -507,6 +605,7 @@ public class WireGuardAdapter {
             }
 
         case .stopped:
+            if hasArbiter { _ = self.arbitratePath(path, handle: nil, resolutionResults: []) }
             // no-op
             break
         }
@@ -516,6 +615,80 @@ public class WireGuardAdapter {
     }
 
     // MARK: - iOS offline detection helpers
+
+    #if os(iOS)
+    private func runtimeLiveness(handle: Int32) -> WireGuardRuntimeLiveness? {
+        guard let settings = wgGetConfig(handle) else { return nil }
+        defer { free(settings) }
+        let config = String(cString: settings)
+        var lastHandshakeSec: Int64?
+        var rxBytes: UInt64 = 0
+        var txBytes: UInt64 = 0
+        for line in config.split(separator: "\n") {
+            let fields = line.split(separator: "=", maxSplits: 1)
+            guard fields.count == 2 else { continue }
+            switch fields[0] {
+            case "last_handshake_time_sec":
+                if let seconds = Int64(fields[1]), seconds > 0 {
+                    lastHandshakeSec = max(lastHandshakeSec ?? 0, seconds)
+                }
+            case "rx_bytes":
+                guard let bytes = UInt64(fields[1]) else { return nil }
+                let sum = rxBytes.addingReportingOverflow(bytes)
+                guard !sum.overflow else { return nil }
+                rxBytes = sum.partialValue
+            case "tx_bytes":
+                guard let bytes = UInt64(fields[1]) else { return nil }
+                let sum = txBytes.addingReportingOverflow(bytes)
+                guard !sum.overflow else { return nil }
+                txBytes = sum.partialValue
+            default:
+                continue
+            }
+        }
+        return WireGuardRuntimeLiveness(backendEpoch: self.backendEpoch, status: self.lastPathStatus,
+                                       lastHandshakeSec: lastHandshakeSec, rxBytes: rxBytes, txBytes: txBytes)
+    }
+
+    private func arbitratePath(_ path: Network.NWPath, handle: Int32?, resolutionResults: [EndpointResolutionResult?]) -> WireGuardPathAction {
+        guard let arbiter = self.pathUpdateArbiter else { return .reapply }
+        let runtime = handle.flatMap { self.runtimeLiveness(handle: $0) }
+        var resolutionFailed = false
+        let endpoints = resolutionResults.compactMap { result -> String? in
+            switch result {
+            case .success((_, let endpoint))?: return endpoint.stringRepresentation
+            case .failure?: resolutionFailed = true; return nil
+            case nil: return nil
+            }
+        }
+        var linkQuality: Int?
+        if #available(iOS 26, *) {
+            switch path.linkQuality {
+            case .unknown: linkQuality = 0
+            case .minimal: linkQuality = 1
+            case .moderate: linkQuality = 2
+            case .good: linkQuality = 3
+            @unknown default: linkQuality = nil
+            }
+        }
+        let update = WireGuardPathUpdate(
+            sequence: self.pathSequence, backendEpoch: self.backendEpoch, status: path.status,
+            interfaces: path.availableInterfaces.map { ($0.name, $0.type, $0.index) },
+            supportsIPv4: path.supportsIPv4, supportsIPv6: path.supportsIPv6, supportsDNS: path.supportsDNS,
+            isExpensive: path.isExpensive, isConstrained: path.isConstrained, linkQuality: linkQuality,
+            gateways: path.gateways.map { String(describing: $0) }, pathDescription: String(describing: path),
+            resolvedEndpoints: endpoints, resolutionFailed: resolutionFailed,
+            lastHandshakeSec: runtime?.lastHandshakeSec, rxBytes: runtime?.rxBytes ?? 0, txBytes: runtime?.txBytes ?? 0
+        )
+        let action = arbiter(update)
+        if let diagnostic = self.pathUpdateLogHandler {
+            diagnostic(update, action)
+        } else {
+            self.logHandler(.verbose, "Path #\(update.sequence) decision=\(action == .skip ? "skip" : "reapply")")
+        }
+        return action
+    }
+    #endif
 
     private var unsatisfiedGracePeriodAfterNetworkSettings: TimeInterval {
         // Long enough to cover the route-flip window on Wi‑Fi (en0 → utun*) while the first handshake completes,
